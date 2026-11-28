@@ -8,6 +8,15 @@ import { checkRoomOwnership } from '../utils/roomOwnership.js'
 
 const router = express.Router()
 
+// Earlier question texts sent by the teacher page so new questions don't repeat them (rule 7).
+// Only short strings are kept, at most the last 30, so a client can't inflate the AI prompt.
+const cleanPreviousQuestions = (list) =>
+  (Array.isArray(list) ? list : [])
+    .filter(q => typeof q === 'string')
+    .map(q => q.replace(/\s+/g, ' ').trim().slice(0, 200))
+    .filter(Boolean)
+    .slice(-30)
+
 // Apply authentication to all routes
 router.use(authenticate)
 
@@ -43,7 +52,8 @@ router.post('/generate', authorize('teacher'), requireApprovedTeacher, async (re
       numQuestions = 2, 
       difficulty = 'medium',
       provider = 'minimax',
-      questionTypeMix = null
+      questionTypeMix = null,
+      previousQuestions = []
     } = config || {}
 
     if (!transcript || transcript.trim().length === 0) {
@@ -53,7 +63,7 @@ router.post('/generate', authorize('teacher'), requireApprovedTeacher, async (re
       })
     }
 
-    const jobConfig = { numQuestions, difficulty, provider, questionTypeMix }
+    const jobConfig = { numQuestions, difficulty, provider, questionTypeMix, previousQuestions: cleanPreviousQuestions(previousQuestions) }
 
     // Async path (Redis/BullMQ): enqueue and return a jobId immediately, freeing the connection.
     // The client polls GET /questions/jobs/:jobId for the result.
@@ -98,7 +108,8 @@ router.post('/generate-multi', authorize('teacher'), requireApprovedTeacher, asy
       difficulty = 'medium',
       questionTypeMix = null,
       agents = ['agent_1', 'agent_2', 'agent_3'],  // which agents to run
-      provider = 'auto'
+      provider = 'auto',
+      previousQuestions = []
     } = config || {}
 
     if (!transcript || transcript.trim().length === 0) {
@@ -122,7 +133,8 @@ router.post('/generate-multi', authorize('teacher'), requireApprovedTeacher, asy
       difficulty,
       questionTypeMix,
       agents,
-      provider
+      provider,
+      previousQuestions: cleanPreviousQuestions(previousQuestions)
     })
 
     console.log(`[generate-multi] Complete in ${result.totalElapsed}s`)

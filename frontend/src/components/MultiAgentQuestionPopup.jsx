@@ -35,6 +35,12 @@ const FLAG_LABELS = {
   invalid_answer: 'Answer key looks wrong',
   not_grounded: 'Not supported by the content',
   evidence_not_found: 'No supporting quote found',
+  correct_option_longest: 'Correct option stands out (much longer)',
+  repeats_earlier_question: 'Repeats a question already asked',
+  recall_only: 'Only tests sentence recall',
+  weak_distractors: 'No conceptually close wrong option',
+  answer_clue: 'Wording gives the answer away',
+  long_question: 'Longer than two lines',
   not_evaluated: 'Not evaluated'
 }
 

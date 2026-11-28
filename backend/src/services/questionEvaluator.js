@@ -17,6 +17,8 @@
  * Nothing here rewrites a question. The teacher can still select any card manually.
  */
 
+import { TEACHER_QUESTION_RULES } from '../agents/questionRules.js'
+
 export const TARGET_LEVEL = {
   agent_1: 'basic',
   agent_2: 'intermediate',
@@ -35,6 +37,21 @@ export const WEIGHTS = {
 }
 
 export const REJECT_BELOW = 40     // score (0–100) under which a candidate is rejected
+export const LONGEST_OPTION_PENALTY = 10 // rule 4: correct option noticeably longer than the rest
+
+// Approval rule 2 (quality) penalties, in points out of 100. They steer the choice toward the
+// stronger candidate without rejecting a question outright.
+export const CLUE_PENALTY = LONGEST_OPTION_PENALTY // an obvious clue gives the answer away
+export const WEAK_DISTRACTOR_PENALTY = 10          // no conceptually close incorrect option
+export const RECALL_ONLY_PENALTY = 5               // simple sentence recall, no understanding
+export const LONG_QUESTION_PENALTY = 5             // longer than about two lines
+export const LONG_QUESTION_WORDS = 35
+// Approval rule 5: candidates within this many points are "similar in quality"; among them the
+// one that improves topic coverage and variety wins, then the one closest to the teacher's
+// difficulty setting.
+export const SIMILAR_QUALITY_BAND = 5
+const LEVELS = ['basic', 'intermediate', 'advanced']
+const TEACHER_LEVEL = { easy: 'basic', medium: 'intermediate', hard: 'advanced' }
 export const RECOMMEND_FROM = 60   // score at/above which a clean candidate is "acceptable"
 export const DUPLICATE_SIMILARITY = 0.6
 
@@ -83,6 +100,8 @@ export function checkStructure(q, expectedType) {
   const flags = []
   const text = String(q?.question || '').trim()
   if (!text || text === 'Question text missing') flags.push('empty_question')
+  // Approval rule 2: question statements should fit in about two lines.
+  if (text.split(/\s+/).length > LONG_QUESTION_WORDS) flags.push('long_question')
 
   const options = Array.isArray(q?.options) ? q.options : []
   const texts = options.map(o => String(o?.text || '').trim())
@@ -90,7 +109,10 @@ export function checkStructure(q, expectedType) {
   const type = q?.type || 'MCQ'
 
   if (texts.length > 0 && texts.every(t => PLACEHOLDER_OPTION.test(t))) flags.push('placeholder_options')
-  if (new Set(texts.map(norm)).size !== texts.length) flags.push('duplicate_options')
+  // Duplicates are compared case- and space-insensitively but WITH punctuation and order kept, so
+  // sequence options such as "SYN, SYN-ACK, ACK" and "SYN, ACK, SYN-ACK" stay distinct.
+  const sameText = (t) => t.toLowerCase().replace(/\s+/g, ' ').replace(/[\s.]+$/, '')
+  if (new Set(texts.map(sameText)).size !== texts.length) flags.push('duplicate_options')
 
   if (type === 'TF') {
     if (texts.length !== 2) flags.push('wrong_option_count')
@@ -103,22 +125,41 @@ export function checkStructure(q, expectedType) {
     if (texts.length !== 4) flags.push('wrong_option_count')
     if (correct === 0) flags.push('no_correct_option')
     if (correct > 1) flags.push('multiple_correct_options')
+    // Rule 4: the correct option should not stand out by being the longest by a clear margin
+    // (longer than every distractor and at least 30% longer than their average).
+    if (texts.length === 4 && correct === 1) {
+      const correctLen = texts[options.findIndex(o => o?.isCorrect)].length
+      const wrongLens = texts.filter((_, i) => !options[i]?.isCorrect).map(t => t.length)
+      const avgWrong = wrongLens.reduce((a, b) => a + b, 0) / wrongLens.length
+      if (correctLen > Math.max(...wrongLens) && correctLen >= 1.3 * avgWrong && correctLen - avgWrong >= 12) flags.push('correct_option_longest')
+    }
   }
 
   if (expectedType && type !== expectedType) flags.push('type_mismatch')
   return flags
 }
 
+// The hard structural problems of a question (empty, wrong option count, wrong number of correct
+// answers, duplicate or placeholder options). Used by the agents to decide whether to regenerate.
+export function structuralProblems(q, expectedType) {
+  return checkStructure(q, expectedType).filter(f => HARD_FLAGS.has(f))
+}
+
 /**
  * Flatten agentResults into candidates, one per (agent, slot).
- * @param {Object}   agentResults  — { agent_1: { questions: [...] }, ... }
- * @param {string[]} questionTypes — requested type per slot; its length is the slot count
+ * @param {Object}   agentResults      — { agent_1: { questions: [...] }, ... }
+ * @param {string[]} questionTypes     — requested type per slot; its length is the slot count
+ * @param {string[]} [previousQuestions] — question texts already asked in this room
  */
-export function buildCandidates(agentResults, questionTypes) {
+export function buildCandidates(agentResults, questionTypes, previousQuestions = []) {
+  const earlier = (previousQuestions || []).map(String).filter(Boolean)
   const candidates = []
   for (const [agentId, r] of Object.entries(agentResults || {})) {
     const qs = r?.questions || []
     qs.slice(0, questionTypes.length).forEach((q, slot) => {
+      const structuralFlags = checkStructure(q, questionTypes[slot])
+      // Rule 7: a question that repeats one already asked in this room needs the teacher's review.
+      if (earlier.some(p => similarity(q?.question || '', p) >= DUPLICATE_SIMILARITY)) structuralFlags.push('repeats_earlier_question')
       candidates.push({
         key: `${agentId}#${slot}`,
         agentId,
@@ -126,7 +167,7 @@ export function buildCandidates(agentResults, questionTypes) {
         expectedType: questionTypes[slot],
         targetLevel: TARGET_LEVEL[agentId] || 'unspecified',
         question: q,
-        structuralFlags: checkStructure(q, questionTypes[slot])
+        structuralFlags
       })
     })
   }
@@ -134,6 +175,9 @@ export function buildCandidates(agentResults, questionTypes) {
 }
 
 const hasHardFlag = (flags) => flags.some(f => HARD_FLAGS.has(f))
+// Shown to the teacher but not enough on their own to stop a candidate being recommended.
+// The quality flags cost points (see scoreCandidate) instead of blocking.
+const INFO_FLAGS = new Set(['evidence_not_found', 'correct_option_longest', 'long_question', 'recall_only', 'weak_distractors', 'answer_clue'])
 
 function shuffle(arr, rng = Math.random) {
   const a = [...arr]
@@ -211,9 +255,12 @@ export function buildEvaluationContext(transcript, candidates, maxWords = EVAL_C
 /**
  * Build the single evaluation prompt. Only structurally valid candidates are sent.
  * @param {boolean} [excerpted] — true when `transcript` holds relevant excerpts, not the full text
+ * @param {Object}  [ctx] — { previousQuestions: approved question texts, teacherDifficulty: easy|medium|hard }
  * @returns {{ prompt: string|null, idToKey: Object, order: Object }}
  */
-export function buildEvaluationPrompt(candidates, transcript, rng = Math.random, excerpted = false) {
+export function buildEvaluationPrompt(candidates, transcript, rng = Math.random, excerpted = false, ctx = {}) {
+  const previous = (ctx.previousQuestions || []).map(String).filter(Boolean).slice(-30)
+  const teacherLevel = TEACHER_LEVEL[String(ctx.teacherDifficulty || '').toLowerCase()] || null
   const sendable = shuffle(candidates.filter(c => !hasHardFlag(c.structuralFlags)), rng)
   const idToKey = {}
   const order = {}
@@ -236,11 +283,16 @@ Explanation: ${q.explanation || 'N/A'}`
   const prompt = `SESSION CONTENT${excerpted ? ' (the passages of a longer session most relevant to these candidates; "…" marks skipped parts)' : ''}:
 ${transcript}
 
+The candidates were written under these rules; judge them by these rules:
+${TEACHER_QUESTION_RULES}
+PREVIOUSLY APPROVED QUESTIONS IN THIS ROOM (approval rule 4 — mark repeatsEarlier: true for a candidate repeating one's concept, reasoning pattern or question structure):
+${previous.length ? previous.map(q => `- ${q}`).join('\n') : '(none yet)'}
+${teacherLevel ? `\nTEACHER'S DIFFICULTY SETTING: ${String(ctx.teacherDifficulty).toLowerCase()} (closest level: ${teacherLevel}). Judge each candidate's actualLevel honestly; do not change its scores because of this setting.\n` : ''}
 CANDIDATES (${sendable.length}):
 ${blocks}
 
 Evaluate EVERY candidate exactly once. Return JSON in exactly this shape:
-{"evaluations":[{"id":"C1","relevance":1,"correctness":1,"answerValidity":1,"clarity":1,"educationalValue":1,"difficultyFit":1,"answerValid":true,"grounded":true,"evidence":"","duplicateOf":null,"note":""}]}`
+{"evaluations":[{"id":"C1","relevance":1,"correctness":1,"answerValidity":1,"clarity":1,"educationalValue":1,"difficultyFit":1,"answerValid":true,"grounded":true,"evidence":"","duplicateOf":null,"actualLevel":"basic","recallOnly":false,"closeDistractor":true,"obviousClue":false,"repeatsEarlier":false,"note":""}]}`
 
   return { prompt, idToKey, order }
 }
@@ -303,7 +355,18 @@ export function scoreCandidate(candidate, rawEval, transcript) {
     criteria[k] = clampScore(rawEval[k])
     weighted += criteria[k] * w
   }
-  const score = Math.round(((weighted - 1) / 4) * 100)
+  // Approval rule 2 (quality) checks — each failed one costs points so the stronger candidate
+  // wins; none rejects a question on its own.
+  const type = candidate.question?.type || candidate.expectedType
+  if (rawEval.obviousClue === true) flags.push('answer_clue')
+  if (rawEval.recallOnly === true) flags.push('recall_only')
+  if (rawEval.closeDistractor === false && type !== 'TF') flags.push('weak_distractors')
+  const penalty =
+    (flags.includes('correct_option_longest') || flags.includes('answer_clue') ? CLUE_PENALTY : 0) +
+    (flags.includes('weak_distractors') ? WEAK_DISTRACTOR_PENALTY : 0) +
+    (flags.includes('recall_only') ? RECALL_ONLY_PENALTY : 0) +
+    (flags.includes('long_question') ? LONG_QUESTION_PENALTY : 0)
+  const score = Math.max(0, Math.round(((weighted - 1) / 4) * 100) - penalty)
 
   const answerValid = rawEval.answerValid !== false
   const grounded = rawEval.grounded !== false
@@ -311,16 +374,19 @@ export function scoreCandidate(candidate, rawEval, transcript) {
   if (!answerValid) flags.push('invalid_answer')
   if (!grounded) flags.push('not_grounded')
   if (!evidenceFound) flags.push('evidence_not_found')
+  // Approval rule 4: repeating an already approved concept, reasoning pattern or structure (as
+  // judged by Agent 4, or caught by wording overlap in code) rejects the candidate.
+  if (rawEval.repeatsEarlier === true && !flags.includes('repeats_earlier_question')) flags.push('repeats_earlier_question')
+  const repeats = flags.includes('repeats_earlier_question')
+  const actualLevel = LEVELS.includes(String(rawEval.actualLevel).toLowerCase()) ? String(rawEval.actualLevel).toLowerCase() : null
 
-  // evidence_not_found is informational: models often paraphrase quotes, so it is surfaced to the
-  // teacher but does not by itself block a candidate the evaluator judged grounded.
-  const blocking = flags.filter(f => f !== 'evidence_not_found')
+  const blocking = flags.filter(f => !INFO_FLAGS.has(f))
   let verdict
-  if (!answerValid || !grounded || score < REJECT_BELOW) verdict = 'rejected'
+  if (!answerValid || !grounded || repeats || score < REJECT_BELOW) verdict = 'rejected'
   else if (score < RECOMMEND_FROM || blocking.length > 0) verdict = 'needs_review'
   else verdict = 'acceptable'
 
-  return { score, verdict, flags, answerValid, grounded, evidenceFound, note: String(rawEval.note || '').slice(0, 300), criteria }
+  return { score, verdict, flags, answerValid, grounded, evidenceFound, actualLevel, note: String(rawEval.note || '').slice(0, 300), criteria }
 }
 
 // Higher is better. Ties: score → answerValidity → correctness → clarity → (shuffled) prompt
@@ -335,41 +401,63 @@ function compareCandidates(a, b, order) {
   return (order[a.key] ?? 1e9) - (order[b.key] ?? 1e9)
 }
 
+// The opening words of a question ("which of", "what would"), used to vary question structure.
+const stemOf = (q) => norm(q?.question || '').split(' ').slice(0, 2).join(' ')
+
 /**
- * Pick one candidate per slot. Slots are filled most-confident first so a strong question is not
- * displaced by a weaker duplicate in another slot.
+ * Approve one candidate per slot (approval rules 5 and 6). Only an 'acceptable' candidate can be
+ * approved; if none is, every candidate in the slot is rejected ('no_good_candidate') and the slot
+ * is regenerated by the caller. Among candidates within SIMILAR_QUALITY_BAND points of the best,
+ * the one that improves topic coverage and question variety wins (least overlap with previously
+ * approved and already-picked questions, a question opening not used yet), then the one whose
+ * actual difficulty is closest to the teacher's setting, then the usual tie-breaks. Slots are
+ * filled most-confident first so a strong question is not displaced by a weaker duplicate.
+ * @param {Object} [ctx] — { previousQuestions: approved texts, teacherDifficulty: easy|medium|hard }
  * @returns {Object} slot -> { pick, status, overlaps }
  */
-export function selectRecommendations(evaluated, numSlots, order = {}) {
+export function selectRecommendations(evaluated, numSlots, order = {}, ctx = {}) {
+  const previous = (ctx.previousQuestions || []).map(String).filter(Boolean)
+  const teacherLevel = TEACHER_LEVEL[String(ctx.teacherDifficulty || '').toLowerCase()] || null
   const bySlot = Array.from({ length: numSlots }, () => [])
   for (const c of evaluated) if (c.slot < numSlots) bySlot[c.slot].push(c)
   bySlot.forEach(list => list.sort((a, b) => compareCandidates(a, b, order)))
 
   const slotOrder = [...bySlot.keys()].sort((x, y) => {
-    const top = (i) => bySlot[i].find(c => c.evaluation.verdict !== 'rejected')?.evaluation.score ?? -1
+    const top = (i) => bySlot[i].find(c => c.evaluation.verdict === 'acceptable')?.evaluation.score ?? -1
     return top(y) - top(x)
   })
 
   const chosen = []
   const picks = {}
   for (const slot of slotOrder) {
-    const list = bySlot[slot]
-    const acceptable = list.filter(c => c.evaluation.verdict === 'acceptable')
-    const review = list.filter(c => c.evaluation.verdict === 'needs_review' && c.evaluation.score !== null)
-    const pool = acceptable.length > 0 ? acceptable : review
-    const status = acceptable.length > 0 ? 'recommended' : review.length > 0 ? 'needs_review' : 'no_good_candidate'
-
+    const pool = bySlot[slot].filter(c => c.evaluation.verdict === 'acceptable')
     if (pool.length === 0) {
-      picks[slot] = { pick: null, status, overlaps: false }
+      picks[slot] = { pick: null, status: 'no_good_candidate', overlaps: false }
       continue
     }
     const isDup = (c) => chosen.some(o =>
       similarity(fingerprint(c.question), fingerprint(o.question)) >= DUPLICATE_SIMILARITY ||
       c.evaluation.duplicateOfKey === o.key || o.evaluation.duplicateOfKey === c.key)
-    const fresh = pool.find(c => !isDup(c))
-    const pick = fresh || pool[0]
+    const fresh = pool.filter(c => !isDup(c))
+    const candidatesForPick = fresh.length > 0 ? fresh : pool
+
+    // Rule 5 tie-break among similar-quality candidates.
+    const best = candidatesForPick[0].evaluation.score
+    const band = candidatesForPick.filter(c => c.evaluation.score >= best - SIMILAR_QUALITY_BAND)
+    const coverage = (c) => {
+      const others = [...previous, ...chosen.map(o => o.question?.question || '')]
+      const maxSim = others.length ? Math.max(...others.map(t => similarity(c.question?.question || '', t))) : 0
+      const newStem = !chosen.some(o => stemOf(o.question) === stemOf(c.question)) ? 0.1 : 0
+      return (1 - maxSim) + newStem
+    }
+    const levelDistance = (c) => teacherLevel && c.evaluation.actualLevel
+      ? Math.abs(LEVELS.indexOf(c.evaluation.actualLevel) - LEVELS.indexOf(teacherLevel))
+      : 0
+    const pick = [...band].sort((a, b) =>
+      (coverage(b) - coverage(a)) || (levelDistance(a) - levelDistance(b)) || compareCandidates(a, b, order)
+    )[0]
     chosen.push(pick)
-    picks[slot] = { pick, status, overlaps: !fresh }
+    picks[slot] = { pick, status: 'recommended', overlaps: fresh.length === 0 }
   }
   return picks
 }
@@ -378,7 +466,7 @@ function slotReasoning(status, pick, list, overlaps) {
   if (status === 'unavailable') return 'The AI evaluator could not assess this question. Please review the candidates manually.'
   if (status === 'no_good_candidate') {
     const notes = list.map(c => c.evaluation.note).filter(Boolean).slice(0, 2).join(' ')
-    return `No candidate met the quality bar. Edit a question or regenerate.${notes ? ' ' + notes : ''}`
+    return `All candidates were rejected (weak, inaccurate, repetitive or ambiguous).${notes ? ' ' + notes : ''}`
   }
   const base = pick.evaluation.note || 'Strongest candidate on correctness, clarity and relevance.'
   const caution = status === 'needs_review' ? ' Best available, but review it before launching.' : ''
@@ -397,12 +485,13 @@ function slotReasoning(status, pick, list, overlaps) {
  * @param {Function} [p.rng]         — random source (tests)
  * @returns {Promise<{ results: Array, meta: { elapsed, error, evaluatedCount } }>}
  */
-export async function evaluateCandidates({ agentResults, questionTypes, transcript, callModel, rng = Math.random }) {
+export async function evaluateCandidates({ agentResults, questionTypes, transcript, callModel, previousQuestions = [], difficulty = null, rng = Math.random }) {
   const start = Date.now()
   const numSlots = questionTypes.length
-  const candidates = buildCandidates(agentResults, questionTypes)
+  const ctx = { previousQuestions, teacherDifficulty: difficulty }
+  const candidates = buildCandidates(agentResults, questionTypes, previousQuestions)
   const { context, excerpted } = buildEvaluationContext(transcript, candidates)
-  const { prompt, idToKey, order } = buildEvaluationPrompt(candidates, context, rng, excerpted)
+  const { prompt, idToKey, order } = buildEvaluationPrompt(candidates, context, rng, excerpted, ctx)
 
   let rawByKey = {}
   let error = null
@@ -431,7 +520,7 @@ export async function evaluateCandidates({ agentResults, questionTypes, transcri
     return { ...c, evaluation }
   })
 
-  const picks = rawByKey === null ? {} : selectRecommendations(evaluated, numSlots, order)
+  const picks = rawByKey === null ? {} : selectRecommendations(evaluated, numSlots, order, ctx)
 
   const results = []
   for (let slot = 0; slot < numSlots; slot++) {
@@ -458,6 +547,7 @@ export async function evaluateCandidates({ agentResults, questionTypes, transcri
         answerValid: c.evaluation.answerValid,
         grounded: c.evaluation.grounded,
         evidenceFound: c.evaluation.evidenceFound,
+        actualLevel: c.evaluation.actualLevel || null,
         flags: c.evaluation.flags,
         note: c.evaluation.note
       }))

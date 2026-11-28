@@ -23,8 +23,8 @@ import agent60 from '../agents/agent60.js'
 import agent75 from '../agents/agent75.js'
 import agent90 from '../agents/agent90.js'
 import agentEvaluator from '../agents/agent_evaluator.js'
-import { buildQuestionPrompt, parseQuestions } from './questionService.js'
-import { evaluateCandidates } from './questionEvaluator.js'
+import { buildQuestionPrompt, parseQuestions, balanceAnswerPositions, planAnswerPositions } from './questionService.js'
+import { evaluateCandidates, checkStructure, structuralProblems } from './questionEvaluator.js'
 
 // All available generator agent configs, keyed by agentId for easy lookup
 const AGENTS = {
@@ -77,43 +77,78 @@ const isRateLimitError = (msg) =>
 
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
 
+// Rule 9 checks on one agent's output: missing questions, broken structure (option count, number
+// of correct answers, duplicate/placeholder options) and a type other than the one requested.
+function findProblems(questions, questionTypes) {
+  const problems = []
+  if (questions.length < questionTypes.length) {
+    problems.push(`only ${questions.length} of ${questionTypes.length} questions were returned`)
+  }
+  questions.forEach((q, i) => {
+    const flags = [...structuralProblems(q, questionTypes[i])]
+    if (checkStructure(q, questionTypes[i]).includes('type_mismatch')) flags.push(`type should be ${questionTypes[i]}`)
+    if (flags.length > 0) problems.push(`question ${i + 1}: ${flags.join(', ').replace(/_/g, ' ')}`)
+  })
+  return problems
+}
+
 /**
  * Run a SINGLE agent against a transcript.
  * Uses the agent's systemInstruction + the shared question prompt.
  *
  * @param {Object} agentConfig — One of agent60/agent75/agent90
  * @param {string} transcript  — The session transcript text
- * @param {Object} cfg         — { difficulty, questionTypes, provider, batchId, stats, callModel }
+ * @param {Object} cfg         — { difficulty, questionTypes, provider, batchId, stats, callModel, previousQuestions }
  * @returns {Promise<Object>}  — { agentId, questions: [...], error: null } or { agentId, questions: [], error: '...' }
  */
 async function runSingleAgent(agentConfig, transcript, cfg) {
-  const { difficulty = 'medium', questionTypes, provider = 'auto', batchId, stats, callModel } = cfg
+  const { difficulty = 'medium', questionTypes, provider = 'auto', batchId, stats, callModel, previousQuestions = [], answerPositions = null } = cfg
   const startTime = Date.now()
 
   try {
     // Build the user prompt (injecting the specific agent profile to create true variance)
-    const userPrompt = buildQuestionPrompt(transcript, questionTypes, difficulty, AGENT_PROFILE[agentConfig.agentId] || null)
+    const userPrompt = buildQuestionPrompt(transcript, questionTypes, difficulty, AGENT_PROFILE[agentConfig.agentId] || null, { previousQuestions })
 
     console.log(`[multi-agent] Running ${agentConfig.label} (${agentConfig.agentId})...`)
 
-    // Call AI provider with this agent's persona
-    const responseText = await callModel({
-      userPrompt,
-      systemInstruction: agentConfig.systemInstruction,
-      provider,
-      stats
-    })
-
-    const elapsed = ((Date.now() - startTime) / 1000).toFixed(1)
-    console.log(`[multi-agent] ${agentConfig.agentId} returned ${responseText?.length || 0} chars in ${elapsed}s`)
-
-    // Parse the response using the existing parser, then cap to the configured count so an
-    // over-producing model can never add extra slots to the teacher's review popup.
-    const parsed = parseQuestions(responseText, questionTypes)
-    const questions = parsed.slice(0, questionTypes.length)
-    if (parsed.length > questions.length) {
-      console.warn(`[multi-agent] ${agentConfig.agentId} returned ${parsed.length} questions; capped to ${questions.length}`)
+    // One model call → parsed questions, capped to the configured count (an over-producing model
+    // can never add extra slots), plus the rule-9 problems found in them.
+    const generateOnce = async (prompt) => {
+      const responseText = await callModel({
+        userPrompt: prompt,
+        systemInstruction: agentConfig.systemInstruction,
+        provider,
+        stats
+      })
+      console.log(`[multi-agent] ${agentConfig.agentId} returned ${responseText?.length || 0} chars in ${((Date.now() - startTime) / 1000).toFixed(1)}s`)
+      const parsed = parseQuestions(responseText, questionTypes)
+      const capped = parsed.slice(0, questionTypes.length)
+      if (parsed.length > capped.length) {
+        console.warn(`[multi-agent] ${agentConfig.agentId} returned ${parsed.length} questions; capped to ${capped.length}`)
+      }
+      return { questions: capped, problems: findProblems(capped, questionTypes) }
     }
+
+    let { questions, problems } = await generateOnce(userPrompt)
+
+    // Rule 9: if any question fails the checks (or some are missing), regenerate ONCE, telling the
+    // model what was wrong, and keep whichever attempt is better. A failed retry keeps the first.
+    if (problems.length > 0) {
+      console.warn(`[multi-agent] ${agentConfig.agentId} output failed checks (${problems.join('; ')}); regenerating once`)
+      try {
+        const retry = await generateOnce(`${userPrompt}\n\nYOUR PREVIOUS ANSWER FAILED THESE CHECKS — fix them and return the FULL set again:\n${problems.map(p => `- ${p}`).join('\n')}`)
+        if (retry.problems.length < problems.length || (retry.problems.length === problems.length && retry.questions.length > questions.length)) {
+          ;({ questions, problems } = retry)
+        }
+      } catch (retryErr) {
+        console.warn(`[multi-agent] ${agentConfig.agentId} regeneration failed (${retryErr.message.split('\n')[0]}); keeping the first attempt`)
+      }
+    }
+
+    // Rule 5: spread correct answers evenly across A–D (models favour A/B), using the per-slot plan
+    // shared by all agents so the launched set is balanced whichever agent wins each slot.
+    questions = balanceAnswerPositions(questions, Math.random, answerPositions)
+    const elapsed = ((Date.now() - startTime) / 1000).toFixed(1)
 
     if (questions.length === 0) {
       console.error(`[multi-agent] ${agentConfig.agentId} parsed 0 questions`)
@@ -248,6 +283,12 @@ export function resolveQuestionTypes(numQuestions, questionTypeMix) {
   return Array(numQuestions).fill('MCQ')
 }
 
+// Approval rule 6: regenerate a slot once when Agent 4 rejects all of its candidates. Set
+// MULTI_AGENT_REGENERATE_REJECTED=0 to turn it off. Not attempted after this much time, so the
+// request stays inside the 5-minute limit.
+const REGENERATE_REJECTED_SLOTS = process.env.MULTI_AGENT_REGENERATE_REJECTED !== '0'
+const REGENERATE_DEADLINE_MS = Number(process.env.MULTI_AGENT_REGENERATE_DEADLINE_MS) || 120000
+
 // Trim very long transcripts to avoid exhausting the provider's tokens-per-minute quota.
 // Keeping it under ~7,500 words gives each agent ~10K tokens, well within limits.
 const MAX_WORDS = 7500
@@ -271,7 +312,8 @@ export async function generateMultiAgentQuestions(transcript, cfg = {}, deps = {
     difficulty = 'medium',
     questionTypeMix = null,
     agents: requestedAgents = ['agent_1', 'agent_2', 'agent_3'],
-    provider = 'auto'
+    provider = 'auto',
+    previousQuestions = [] // question texts already asked in this room (rule 7: no repetition)
   } = cfg
   const callModel = deps.callModel || callGemini
 
@@ -312,28 +354,36 @@ export async function generateMultiAgentQuestions(transcript, cfg = {}, deps = {
   // Generate a unique batch ID so all questions from this run can be linked
   const batchId = `batch_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`
 
-  const runCfg = { difficulty, questionTypes, provider, batchId, stats, callModel }
+  // One correct-answer position per MCQ slot, shared by every agent (rule 5).
+  const answerPositions = planAnswerPositions(questionTypes)
+  const runCfg = { difficulty, questionTypes, provider, batchId, stats, callModel, previousQuestions, answerPositions }
 
   // Sequential mode keeps the inter-agent buffer to avoid consecutive-request TPM spikes.
   const INTER_AGENT_DELAY_MS = wordCount > 3000 ? 3000 : wordCount > 1000 ? 2000 : 1000
   // Concurrent mode staggers starts slightly so the provider doesn't see one simultaneous burst.
   const STAGGER_MS = 250
 
-  const results = new Array(validAgents.length)
-  let next = 0
-  const worker = async () => {
-    while (next < validAgents.length) {
-      const i = next++
-      if (concurrency === 1 && i > 0) {
-        console.log(`[multi-agent] Waiting ${INTER_AGENT_DELAY_MS}ms before next agent...`)
-        await sleep(INTER_AGENT_DELAY_MS)
-      } else if (concurrency > 1 && i > 0) {
-        await sleep(STAGGER_MS * i)
+  // Run every agent (in parallel by default) with the given config; results in requested order.
+  const runAllAgents = async (cfgForRun) => {
+    const results = new Array(validAgents.length)
+    let next = 0
+    const worker = async () => {
+      while (next < validAgents.length) {
+        const i = next++
+        if (concurrency === 1 && i > 0) {
+          console.log(`[multi-agent] Waiting ${INTER_AGENT_DELAY_MS}ms before next agent...`)
+          await sleep(INTER_AGENT_DELAY_MS)
+        } else if (concurrency > 1 && i > 0) {
+          await sleep(STAGGER_MS * i)
+        }
+        results[i] = await runAgentWithRetry(AGENTS[validAgents[i]], trimmedTranscript, cfgForRun)
       }
-      results[i] = await runAgentWithRetry(AGENTS[validAgents[i]], trimmedTranscript, runCfg)
     }
+    await Promise.all(Array.from({ length: concurrency }, worker))
+    return results
   }
-  await Promise.all(Array.from({ length: concurrency }, worker))
+
+  const results = await runAllAgents(runCfg)
 
   // Insert in the requested order so the response shape is stable regardless of finish order.
   validAgents.forEach((agentId, i) => {
@@ -347,6 +397,7 @@ export async function generateMultiAgentQuestions(transcript, cfg = {}, deps = {
   const successfulResults = Object.values(agentResults).filter(r => r.questions.length > 0)
   let evaluatorResults = []
   let evaluatorMeta = { elapsed: '0.0', error: null, evaluatedCount: 0 }
+  let regeneration = null
 
   if (successfulResults.length > 0) {
     if (concurrency === 1) {
@@ -355,10 +406,12 @@ export async function generateMultiAgentQuestions(transcript, cfg = {}, deps = {
       await sleep(evalDelayMs)
     }
 
-    const { results: evalResults, meta } = await evaluateCandidates({
-      agentResults,
-      questionTypes,
+    const evaluate = (resultsToJudge, typesToJudge, earlierQuestions) => evaluateCandidates({
+      agentResults: resultsToJudge,
+      questionTypes: typesToJudge,
       transcript: trimmedTranscript,
+      previousQuestions: earlierQuestions,
+      difficulty, // the teacher's difficulty setting (approval rule 3 tie-break)
       // One retry on a transient rate-limit / high-demand error, so a momentary 503 doesn't
       // leave the teacher without recommendations.
       callModel: async (userPrompt) => {
@@ -387,12 +440,71 @@ export async function generateMultiAgentQuestions(transcript, cfg = {}, deps = {
         }
       }
     })
+
+    const { results: evalResults, meta } = await evaluate(agentResults, questionTypes, previousQuestions)
     evaluatorResults = evalResults
     evaluatorMeta = meta
     if (meta.error) console.warn(`[multi-agent] Evaluator unavailable: ${meta.error}`)
     console.log(`[multi-agent] Evaluator returned ${evaluatorResults.length} slot result(s) in ${meta.elapsed}s ` +
       `on ${meta.contextWords} words${meta.excerpted ? ' (relevant excerpts)' : ''} ` +
       `(${evaluatorResults.map(r => `${r.questionIndex}:${r.status}${r.recommendedAgentId ? '→' + r.recommendedAgentId : ''}`).join(', ')})`)
+
+    // Regenerate only the given slots: new candidates from every agent, judged again by Agent 4,
+    // then merged back into agentResults / evaluatorResults at the same slot positions.
+    const regenerateSlots = async (slots) => {
+      const t0 = Date.now()
+      const slotTypes = slots.map(i => questionTypes[i])
+      const approvedTexts = evaluatorResults
+        .filter(r => r.status === 'recommended')
+        .map(r => agentResults[r.recommendedAgentId]?.questions?.[r.questionIndex]?.question)
+        .filter(Boolean)
+      const rejectedTexts = slots.flatMap(i => validAgents.map(a => agentResults[a]?.questions?.[i]?.question)).filter(Boolean)
+      console.log(`[multi-agent] Agent 4 rejected every candidate for slot(s) ${slots.map(i => i + 1).join(', ')}; regenerating once`)
+
+      const sub = await runAllAgents({
+        ...runCfg,
+        questionTypes: slotTypes,
+        answerPositions: slots.map(i => answerPositions[i]),
+        batchId: `${batchId}_r`,
+        // Avoid repeating approved questions AND the rejected ones.
+        previousQuestions: [...previousQuestions, ...approvedTexts, ...rejectedTexts]
+      })
+      const subResults = Object.fromEntries(validAgents.map((id, k) => [id, sub[k]]))
+      const done = (recovered) => ({ slots: slots.map(i => i + 1), recovered, elapsed: ((Date.now() - t0) / 1000).toFixed(1) })
+      if (!Object.values(subResults).some(r => r.questions.length > 0)) return done(0)
+
+      const { results: subEval } = await evaluate(subResults, slotTypes, [...previousQuestions, ...approvedTexts])
+      let recovered = 0
+      for (const e of subEval) {
+        if (e.status === 'unavailable') continue // keep the original candidates
+        const slot = slots[e.questionIndex]
+        for (const a of validAgents) {
+          const q = subResults[a]?.questions?.[e.questionIndex]
+          if (q && agentResults[a]) agentResults[a].questions[slot] = q
+        }
+        const merged = {
+          ...e,
+          questionIndex: slot,
+          regenerated: true,
+          reasoning: e.status === 'recommended'
+            ? `Regenerated after every first candidate was rejected. ${e.reasoning}`
+            : 'Every candidate was rejected again after regenerating once (weak, inaccurate, repetitive or ambiguous). Edit a question or regenerate.'
+        }
+        if (e.status === 'recommended') recovered++
+        const pos = evaluatorResults.findIndex(r => r.questionIndex === slot)
+        if (pos >= 0) evaluatorResults[pos] = merged
+      }
+      console.log(`[multi-agent] Regeneration: ${recovered}/${slots.length} slot(s) now approved in ${((Date.now() - t0) / 1000).toFixed(1)}s`)
+      return done(recovered)
+    }
+
+    // Approval rule 6: a slot where Agent 4 rejected every candidate is regenerated ONCE — the
+    // three agents write new questions for just those slots (told to avoid the approved and the
+    // rejected ones) and Agent 4 judges them again. Skipped when time is short.
+    const failedSlots = evaluatorResults.filter(r => r.status === 'no_good_candidate').map(r => r.questionIndex)
+    if (failedSlots.length > 0 && REGENERATE_REJECTED_SLOTS && Date.now() - startTime < REGENERATE_DEADLINE_MS) {
+      regeneration = await regenerateSlots(failedSlots)
+    }
   } else {
     console.warn('[multi-agent] Skipping evaluator — all generator agents failed.')
   }
@@ -413,6 +525,7 @@ export async function generateMultiAgentQuestions(transcript, cfg = {}, deps = {
     agentResults,
     evaluatorResults,
     evaluatorError: evaluatorMeta.error,
+    regeneration, // null, or { slots, recovered, elapsed } when rejected slots were regenerated
     errors,
     totalElapsed,
     timings: {

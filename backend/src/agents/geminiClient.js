@@ -112,6 +112,9 @@ async function callMiniMax({ userPrompt, systemInstruction, temperature = 0.7, s
       if (response.status === 502) {
         throw new Error(`Samagama Gateway Error (502 Bad Gateway): The LLM server at api.vicharanashala.ai is currently under maintenance or restarting. Please try again in a few minutes.`)
       }
+      if (response.status === 404 && isSamagamaKey) {
+        throw new Error(`MiniMax API error (404): the Samagama gateway at api.vicharanashala.ai no longer serves chat completions`)
+      }
       throw new Error(`MiniMax API error (${response.status}): ${errText.substring(0, 300)}`)
     }
 
@@ -536,17 +539,20 @@ export async function callGemini({
     const until = providerCooldownUntil[name] || 0
     if (until > Date.now()) {
       // Deliberately worded without a status code so it never triggers a rate-limit retry.
-      errors.push(`${name}: skipped — account error earlier (no credits or invalid key); retrying in ~${Math.ceil((until - Date.now()) / 60000)} min`)
+      errors.push(`${name}: skipped — unavailable earlier (no credits, invalid key or endpoint gone); retrying in ~${Math.ceil((until - Date.now()) / 60000)} min`)
       continue
     }
     try {
       return await call()
     } catch (err) {
       console.warn(`[aiClient] ${name} API failed: ${err.message}`)
-      if (isAccountError(err.message)) {
+      // A backup provider whose endpoint is gone (404, e.g. the retired Samagama gateway) is as
+      // unusable as one with no credits: skip it for a while instead of calling it every time.
+      const endpointGone = name !== 'Google' && /\(404\)/.test(err.message)
+      if (isAccountError(err.message) || endpointGone) {
         providerCooldownUntil[name] = Date.now() + PROVIDER_COOLDOWN_MS
-        console.warn(`[aiClient] ${name} has an account error; skipping it for ${PROVIDER_COOLDOWN_MS / 60000} min`)
-        errors.push(`${name}: account error (no credits or invalid key) — ${err.message.slice(0, 200).replace(/\(\d{3}\)|\b(429|503)\b|UNAVAILABLE|high demand/g, '')}`)
+        console.warn(`[aiClient] ${name} is unavailable (${endpointGone ? 'endpoint not found' : 'account error'}); skipping it for ${PROVIDER_COOLDOWN_MS / 60000} min`)
+        errors.push(`${name}: ${endpointGone ? 'endpoint not found' : 'account error (no credits or invalid key)'} — ${err.message.slice(0, 200).replace(/\(\d{3}\)|\b(429|503)\b|UNAVAILABLE|high demand/g, '')}`)
       } else {
         errors.push(`${name}: ${err.message}`)
       }

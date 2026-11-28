@@ -10,6 +10,7 @@ import QuestionApprovalPopup from '../components/QuestionApprovalPopup'
 import TextQuestionApprovalPopup from '../components/TextQuestionApprovalPopup'
 import CreateQuestionOverlay from '../components/CreateQuestionOverlay'
 import TextToQuestionsPopup from '../components/TextToQuestionsPopup'
+import MultiAgentQuestionPopup from '../components/MultiAgentQuestionPopup'
 import RoomSettingsModal from '../components/RoomSettingsModal'
 import SoundToggle from '../components/SoundToggle'
 import Leaderboard from '../components/Leaderboard'
@@ -103,6 +104,10 @@ function RoomDetailPage() {
   const [showGeneratingPopup, setShowGeneratingPopup] = useState(false)
   const [pendingTextQuestions, setPendingTextQuestions] = useState([])
   const [generatedQuestions, setGeneratedQuestions] = useState([])
+  // Texts of the room's most recent questions, sent with each generation request so the AI does not
+  // repeat a question or concept already asked in this room (generation rule 7).
+  const previousQuestionTexts = () =>
+    generatedQuestions.slice(0, 30).map(q => q?.question).filter(t => typeof t === 'string' && t.trim())
   // Multi-Agent state
   const [showMultiAgentPopup, setShowMultiAgentPopup] = useState(false)
   const [multiAgentResults, setMultiAgentResults] = useState(null)
@@ -396,6 +401,7 @@ function RoomDetailPage() {
       try {
         console.log('[SEGMENT] Multi-agent generation...')
         await handleMultiAgentGenerate(textToUse, 'segment')
+        markSegmentUsed(currentSegment)
         saveTranscript(room._id, currentSegment, textToUse, roomSettings.segmentTime * 60)
           .catch((err) => console.error('[SEGMENT] Failed to save transcript:', err))
       } catch (error) {
@@ -449,7 +455,8 @@ function RoomDetailPage() {
         numQuestions: roomSettings.questionsPerSegment,
         difficulty: roomSettings.difficulty,
         provider: roomSettings.questionProvider || 'auto',
-        questionTypeMix: roomSettings.questionTypeMix || { MCQ: 0, TF: 100, MSQ: 0 }
+        questionTypeMix: roomSettings.questionTypeMix || { MCQ: 0, TF: 100, MSQ: 0 },
+        previousQuestions: previousQuestionTexts()
       }, { signal: genAbortRef.current.signal })
 
       setIsGeneratingQuestions(false)
@@ -508,7 +515,8 @@ function RoomDetailPage() {
         numQuestions: roomSettings.questionsPerSegment,
         difficulty: roomSettings.difficulty,
         provider: roomSettings.questionProvider || 'auto',
-        questionTypeMix: typeMix
+        questionTypeMix: typeMix,
+        previousQuestions: previousQuestionTexts()
       }, { signal: genAbortRef.current.signal })
 
       setIsGeneratingFromText(false)
@@ -1106,7 +1114,8 @@ function RoomDetailPage() {
         numQuestions: roomSettings.questionsPerSegment || 2, // use the room-configured questions per segment
         difficulty: roomSettings.difficulty,
         questionTypeMix: questionTypeMixOverride || roomSettings.questionTypeMix || { MCQ: 50, TF: 30, MSQ: 20 },
-        agents: roomSettings.activeAgents || ['agent_1', 'agent_2', 'agent_3']
+        agents: roomSettings.activeAgents || ['agent_1', 'agent_2', 'agent_3'],
+        previousQuestions: previousQuestionTexts()
       })
 
       setShowGeneratingPopup(false)
@@ -1185,6 +1194,18 @@ function RoomDetailPage() {
       // it targets `currentSegment` (matching handleSegmentComplete) and does NOT advance the counter
       // — it re-does segment N, it does not move to N+1 (the next segment is bumped later by
       // startRecording when the teacher resumes).
+
+      // Multi-agent rooms: the 3 agents + Agent 4, with the room's question type distribution
+      // (the review popup opens when handleMultiAgentGenerate resolves).
+      if (roomSettings.multiAgentEnabled) {
+        await handleMultiAgentGenerate(textToUse, 'manual')
+        markSegmentUsed(currentSegment)
+        saveTranscript(room._id, currentSegment, textToUse, roomSettings.segmentTime * 60)
+          .catch((err) => console.error('[MANUAL] Failed to save transcript:', err))
+        return
+      }
+
+      // Single-agent rooms
       const questions = await generateQuestionsFromText(textToUse, currentSegment)
       if (questions && questions.length > 0) {
         setPendingQuestions(questions)

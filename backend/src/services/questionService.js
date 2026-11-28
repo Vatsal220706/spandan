@@ -4,6 +4,8 @@ import Question from '../models/Question.js'
 import Response from '../models/Response.js'
 import Room from '../models/Room.js'
 import { config, AI_PROVIDERS } from '../config.js'
+import { callGemini } from '../agents/geminiClient.js'
+import { TEACHER_QUESTION_RULES } from '../agents/questionRules.js'
 
 // Re-export for convenience
 export { AI_PROVIDERS }
@@ -229,10 +231,18 @@ function generateFromMix(questionTypeMix, numQuestions) {
   return types.slice(0, numQuestions)
 }
 
-// Build prompt for question generation
-export function buildQuestionPrompt(transcript, questionTypes, difficulty, agentProfile = null) {
+// How many earlier questions from the room are shown to the model so it does not repeat them.
+export const MAX_PREVIOUS_QUESTIONS = 30
+
+// Build prompt for question generation.
+// options.previousQuestions — question texts already asked in this room (rule 7: no repetition).
+export function buildQuestionPrompt(transcript, questionTypes, difficulty, agentProfile = null, options = {}) {
   const diff = String(difficulty || 'medium').toLowerCase()
-  
+  const previousQuestions = (Array.isArray(options.previousQuestions) ? options.previousQuestions : [])
+    .map(q => String(q || '').replace(/\s+/g, ' ').trim().slice(0, 200))
+    .filter(Boolean)
+    .slice(-MAX_PREVIOUS_QUESTIONS)
+
   let relativeHierarchy = '';
   let bloomEmphasis = '';
   let toughness = '';
@@ -299,6 +309,10 @@ export function buildQuestionPrompt(transcript, questionTypes, difficulty, agent
     }
   }).join('\n')
 
+  const previousBlock = previousQuestions.length > 0
+    ? `\nALREADY ASKED IN THIS ROOM (do NOT repeat these questions, and do not re-test the same concept with different wording):\n${previousQuestions.map(q => `- ${q}`).join('\n')}\n`
+    : ''
+
   return `You are an expert educational assessment designer. Using ONLY the session content below, write ${questionTypes.length} high-quality quiz questions.
 
 SESSION CONTENT:
@@ -317,6 +331,8 @@ ${comprehension}
 - STRICT CONTEXT AND VOCABULARY RULE: Every question, statement, and option MUST stay strictly within the context of the transcript. The words, terminology, and concepts in the question and options MUST be taken directly from the transcript. Do NOT introduce outside topics, external domains, or hypothetical scenarios not mentioned in the transcript.
 - Distractors and false statements must be plausible within the transcript's subject matter — never obviously wrong or completely out of context.
 - The "explanation" is a brief "why" that TEACHES: state what makes the answer correct and why the tempting alternative is wrong, in one or two sentences.
+
+${TEACHER_QUESTION_RULES}${previousBlock}
 
 WORDING:
 - Write each question so it stands on its own as a direct subject-knowledge question.
@@ -455,6 +471,53 @@ export function parseOptions(options, type) {
   }))
 }
 
+// Rule 5 (answer distribution), enforced in code because models tend to put the answer in A or B:
+// each single-answer MCQ's correct option is moved to a position drawn from shuffled rounds of
+// [A, B, C, D], so a set uses every position about equally with no fixed pattern; the distractors
+// are shuffled too. Multi-select options are shuffled; True/False keeps True, False. The answer key
+// is the isCorrect flag on each option, so it moves with the option.
+// plannedPositions (optional): a position (0–3) per question index. Multi-agent generation plans
+// one per SLOT and gives the same plan to all agents, so whichever agent's question is launched
+// for a slot, the launched set stays balanced.
+// types: the type of each slot. Returns a position per slot for MCQ slots (null for others), drawn
+// from shuffled rounds of [A, B, C, D] so the MCQs in a set use every position about equally.
+export function planAnswerPositions(types, rng = Math.random) {
+  let round = []
+  return (types || []).map(t => {
+    if (t !== 'MCQ') return null
+    if (round.length === 0) round = shuffleWith([0, 1, 2, 3], rng)
+    return round.pop()
+  })
+}
+
+function shuffleWith(arr, rng) {
+  const a = [...arr]
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]]
+  }
+  return a
+}
+
+export function balanceAnswerPositions(questions, rng = Math.random, plannedPositions = null) {
+  const shuffle = (arr) => shuffleWith(arr, rng)
+  const planned = Array.isArray(plannedPositions)
+    ? plannedPositions
+    : planAnswerPositions((questions || []).map(q => (q?.type === 'MSQ' || q?.type === 'TF' ? q.type : 'MCQ')), rng)
+  return (questions || []).map((q, i) => {
+    const options = Array.isArray(q?.options) ? q.options : []
+    if (q?.type === 'TF' || options.length < 2) return q
+    const correct = options.filter(o => o.isCorrect)
+    if (q.type !== 'MSQ' && options.length === 4 && correct.length === 1) {
+      const distractors = shuffle(options.filter(o => !o.isCorrect))
+      const target = Number.isInteger(planned[i]) && planned[i] >= 0 && planned[i] <= 3 ? planned[i] : Math.floor(rng() * 4)
+      distractors.splice(target, 0, correct[0])
+      return { ...q, options: distractors }
+    }
+    return { ...q, options: shuffle(options) }
+  })
+}
+
 // MiniMax API call
 async function generateWithMiniMax(prompt) {
   const apiKey = config.minimaxApiKey
@@ -493,6 +556,9 @@ async function generateWithMiniMax(prompt) {
     const errorText = await response.text().catch(() => '')
     if (response.status === 502) {
       throw new Error(`Samagama Gateway Error (502 Bad Gateway): The LLM server at api.vicharanashala.ai is currently under maintenance or restarting. Please try again in a few minutes.`)
+    }
+    if (response.status === 404 && isSamagamaKey) {
+      throw new Error(`MiniMax API error (404): the Samagama gateway at api.vicharanashala.ai no longer serves chat completions. Choose another provider or use a direct MiniMax key.`)
     }
     throw new Error(`API Gateway error (${response.status}): ${errorText.substring(0, 300)}`)
   }
@@ -584,43 +650,16 @@ async function generateWithAnthropic(prompt, model = 'claude-sonnet-4-20250514')
   return data.content?.[0]?.text || ''
 }
 
-// Google Gemini API call
-async function generateWithGoogle(prompt, model = 'gemini-2.0-flash') {
-  const actualModel = (!model || model.includes('3.6') || model.includes('default')) ? 'gemini-2.0-flash' : model
-  const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${actualModel}:generateContent?key=${config.googleApiKey}`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({
-      contents: [
-        {
-          parts: [
-            {
-              text: prompt
-            }
-          ]
-        }
-      ],
-      generationConfig: {
-        temperature: 0.7,
-        maxOutputTokens: 8000
-      }
-    })
-  })
-
-  if (!response.ok) {
-    const errorData = await response.text()
-    throw new Error(`Google API error: ${response.status} - ${errorData}`)
-  }
-
-  const data = await response.json()
-  return data.candidates?.[0]?.content?.parts?.[0]?.text || ''
+// Google Gemini (and 'auto') go through the shared multi-agent client, which tries the current
+// Gemini models in order and skips retired or out-of-quota ones. The old direct call here was
+// pinned to gemini-2.0-flash, which Google retired (every request returned 404).
+async function generateWithSharedClient(prompt, provider) {
+  return callGemini({ userPrompt: prompt, provider })
 }
 
 // Main question generation function
 export async function generateQuestions(transcript, cfg) {
-  const { numQuestions = 2, difficulty = 'medium', provider = 'minimax', questionTypeMix = null } = cfg || {}
+  const { numQuestions = 2, difficulty = 'medium', provider = 'minimax', questionTypeMix = null, previousQuestions = [] } = cfg || {}
 
   if (!transcript || transcript.trim().length === 0) {
     throw new Error('Transcript is required')
@@ -630,35 +669,52 @@ export async function generateQuestions(transcript, cfg) {
   const questionTypes = questionTypeMix 
     ? generateFromMix(questionTypeMix, numQuestions)
     : getQuestionTypeMix(numQuestions)
-  const prompt = buildQuestionPrompt(transcript, questionTypes, difficulty)
+  const prompt = buildQuestionPrompt(transcript, questionTypes, difficulty, null, { previousQuestions })
 
   console.log(`Generating ${numQuestions} questions with ${provider} from a ${transcript.length}-char transcript...`)
 
   let responseText
 
-  switch (provider) {
-    case 'minimax':
-      if (!config.minimaxApiKey) throw new Error('MiniMax API key not configured')
-      responseText = await generateWithMiniMax(prompt)
-      break
-    case 'openai':
-      if (!config.openaiApiKey) throw new Error('OpenAI API key not configured')
-      responseText = await generateWithOpenAI(prompt)
-      break
-    case 'anthropic':
-      if (!config.anthropicApiKey) throw new Error('Anthropic API key not configured')
-      responseText = await generateWithAnthropic(prompt)
-      break
-    case 'google':
-      if (!config.googleApiKey) throw new Error('Google API key not configured')
-      responseText = await generateWithGoogle(prompt)
-      break
-    default:
-      throw new Error(`Unknown provider: ${provider}`)
+  try {
+    switch (provider) {
+      case 'minimax':
+        if (!config.minimaxApiKey) throw new Error('MiniMax API key not configured')
+        responseText = await generateWithMiniMax(prompt)
+        break
+      case 'openai':
+        if (!config.openaiApiKey) throw new Error('OpenAI API key not configured')
+        responseText = await generateWithOpenAI(prompt)
+        break
+      case 'anthropic':
+        if (!config.anthropicApiKey) throw new Error('Anthropic API key not configured')
+        responseText = await generateWithAnthropic(prompt)
+        break
+      case 'google':
+        if (!config.googleApiKey) throw new Error('Google API key not configured')
+        responseText = await generateWithSharedClient(prompt, 'google')
+        break
+      case 'auto':
+        // The teacher UI's default provider: Gemini first, then the other configured providers.
+        responseText = await generateWithSharedClient(prompt, 'auto')
+        break
+      default:
+        throw new Error(`Unknown provider: ${provider}`)
+    }
+  } catch (err) {
+    // The room's chosen provider failed (e.g. the Samagama MiniMax gateway now answers 404, or
+    // OpenAI has no credits). Rather than fail the teacher's request, fall back to the shared client
+    // (Gemini first, then any other working provider). 'google'/'auto' already used that client.
+    if (provider === 'google' || provider === 'auto') throw err
+    console.warn(`[gen] ${provider} failed (${err.message.split('\n')[0].slice(0, 160)}); falling back to Gemini/auto`)
+    try {
+      responseText = await generateWithSharedClient(prompt, 'auto')
+    } catch (fallbackErr) {
+      throw new Error(`${provider} failed: ${err.message.split('\n')[0].slice(0, 200)}. Fallback also failed: ${fallbackErr.message}`)
+    }
   }
 
   console.log(`[gen] ${provider} returned ${responseText?.length || 0} chars; preview: ${JSON.stringify((responseText || '').slice(0, 140))}`)
-  const questions = parseQuestions(responseText, questionTypes)
+  const questions = balanceAnswerPositions(parseQuestions(responseText, questionTypes))
   if (questions.length === 0) {
     console.error(`[gen] parsed 0 questions from a ${responseText?.length || 0}-char ${provider} response (numQuestions=${numQuestions}, transcript=${transcript.length} chars) — see [gen:parse-fail] above for the raw text`)
   } else {

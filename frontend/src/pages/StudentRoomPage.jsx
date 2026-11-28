@@ -51,6 +51,9 @@ function StudentRoomPage() {
   const studentPlayerRef = useRef(null)
   const teacherVideoTimeRef = useRef(null) // { time, playing, at } — teacher position for the forward-seek ceiling
   const capSuppressUntilRef = useRef(0) // performance.now() until which the forward cap is suspended (post-poll live-edge resume)
+  // The socket effect's new-question handler, so joinSession (outside that effect) can show a
+  // question that is already live when the student joins.
+  const newQuestionHandlerRef = useRef(null)
   const [isLiveStream, setIsLiveStream] = useState(false)
   // True while the teacher's question-approval popup is open. The student video stays paused for the
   // WHOLE popup window (across every question the teacher launches from it), not just per-question.
@@ -213,6 +216,7 @@ function StudentRoomPage() {
       if (r === 'blocked') setSoundBlocked(true)
     }
 
+    newQuestionHandlerRef.current = handleNewQuestion
     socket.on('question:started', handleQuestionStarted)
     socket.on('question:ended', handleQuestionEnded)
     socket.on('new_question', handleNewQuestion)
@@ -253,7 +257,7 @@ function StudentRoomPage() {
 
       // If room has an active live question, show it immediately on join/reconnect!
       if (roomData?.currentQuestion && !roomData.endedAt) {
-        handleNewQuestion(roomData.currentQuestion)
+        newQuestionHandlerRef.current?.(roomData.currentQuestion)
       }
 
       if (user?._id && socket) {
