@@ -238,6 +238,14 @@ function MultiAgentQuestionPopup({
     }
   }, [autoMode, isCurrentLaunched, launchCountdown, isLastQuestion])
 
+  // Every question launched and the answer time of the one just launched has ended: close the
+  // popup (same as "All Done") so the teacher is back on the room screen without a click.
+  useEffect(() => {
+    if (allDone && isCurrentLaunched && launchCountdown === 0) {
+      onClose?.()
+    }
+  }, [allDone, isCurrentLaunched, launchCountdown]) // eslint-disable-line react-hooks/exhaustive-deps
+
   // Why auto-launch is waiting on this slot (shown to the teacher).
   const autoPauseReason = !autoMode || isCurrentLaunched || canAutoLaunch ? null
     : manualSlots.has(currentIndex) ? 'you took over this question'

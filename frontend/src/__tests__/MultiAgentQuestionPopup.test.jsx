@@ -127,6 +127,38 @@ describe('MultiAgentQuestionPopup auto-launch', () => {
     expect(onApprove).not.toHaveBeenCalled()
   })
 
+  it('closes by itself when every question is launched and the last answer time ends', () => {
+    const onClose = jest.fn()
+    renderAuto([rec(0, 'agent_3'), rec(1, 'agent_1')], { onClose })
+    tick(AUTO_LAUNCH_DELAY_S + 5)    // slot 1 launches and ends
+    expect(onClose).not.toHaveBeenCalled()
+    tick(AUTO_LAUNCH_DELAY_S + 4)    // slot 2 launches, 1s of answer time left
+    expect(onClose).not.toHaveBeenCalled()
+    tick(1)
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('closes by itself in manual mode after the last launched question ends', () => {
+    const onClose = jest.fn()
+    render(
+      <MultiAgentQuestionPopup agentResults={agentResults} evaluatorResults={[]} roomSettings={{ timeToAnswer: 5, points: 100 }}
+        onApprove={jest.fn()} onClose={onClose} onRegenerate={jest.fn()} />
+    )
+    fireEvent.click(screen.getAllByText('Select')[0])
+    fireEvent.click(screen.getByText(/Launch to Students/))
+    tick(4)
+    expect(onClose).not.toHaveBeenCalled()
+    tick(1)
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('stays open while some questions are not launched', () => {
+    const onClose = jest.fn()
+    renderAuto([rec(0, 'agent_3'), rec(1, 'agent_1', 'needs_review')], { onClose })
+    tick(AUTO_LAUNCH_DELAY_S + 5 + 10) // slot 1 done; slot 2 waits for the teacher
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
   it('never auto-launches in manual mode', () => {
     const onApprove = renderAuto([rec(0, 'agent_3')], { launchMode: 'manual' })
     tick(AUTO_LAUNCH_DELAY_S + 2)
