@@ -359,7 +359,9 @@ export function scoreCandidate(candidate, rawEval, transcript) {
   // wins; none rejects a question on its own.
   const type = candidate.question?.type || candidate.expectedType
   if (rawEval.obviousClue === true) flags.push('answer_clue')
-  if (rawEval.recallOnly === true) flags.push('recall_only')
+  // A True/False question is a single statement, so checking one fact is what it does: it is not
+  // marked down as "recall only" (that held every TF candidate under the approval bar).
+  if (rawEval.recallOnly === true && type !== 'TF') flags.push('recall_only')
   if (rawEval.closeDistractor === false && type !== 'TF') flags.push('weak_distractors')
   const penalty =
     (flags.includes('correct_option_longest') || flags.includes('answer_clue') ? CLUE_PENALTY : 0) +
@@ -432,7 +434,18 @@ export function selectRecommendations(evaluated, numSlots, order = {}, ctx = {})
   for (const slot of slotOrder) {
     const pool = bySlot[slot].filter(c => c.evaluation.verdict === 'acceptable')
     if (pool.length === 0) {
-      picks[slot] = { pick: null, status: 'no_good_candidate', overlaps: false }
+      // No candidate cleared the bar. If one is usable (valid answer, grounded, not a repeat — only
+      // short of the score), offer the best of those for the teacher to review rather than leaving
+      // the slot empty. The caller still tries regenerating the slot first ('fallback').
+      const usable = bySlot[slot].filter(c => c.evaluation.verdict === 'needs_review' && c.evaluation.score !== null)
+      const isDupOfChosen = (c) => chosen.some(o => similarity(fingerprint(c.question), fingerprint(o.question)) >= DUPLICATE_SIMILARITY)
+      const fallback = usable.find(c => !isDupOfChosen(c)) || usable[0]
+      if (fallback) {
+        chosen.push(fallback)
+        picks[slot] = { pick: fallback, status: 'needs_review', overlaps: isDupOfChosen(fallback), fallback: true }
+      } else {
+        picks[slot] = { pick: null, status: 'no_good_candidate', overlaps: false }
+      }
       continue
     }
     const isDup = (c) => chosen.some(o =>
@@ -462,14 +475,16 @@ export function selectRecommendations(evaluated, numSlots, order = {}, ctx = {})
   return picks
 }
 
-function slotReasoning(status, pick, list, overlaps) {
+function slotReasoning(status, pick, list, overlaps, fallback = false) {
   if (status === 'unavailable') return 'The AI evaluator could not assess this question. Please review the candidates manually.'
   if (status === 'no_good_candidate') {
     const notes = list.map(c => c.evaluation.note).filter(Boolean).slice(0, 2).join(' ')
     return `All candidates were rejected (weak, inaccurate, repetitive or ambiguous).${notes ? ' ' + notes : ''}`
   }
   const base = pick.evaluation.note || 'Strongest candidate on correctness, clarity and relevance.'
-  const caution = status === 'needs_review' ? ' Best available, but review it before launching.' : ''
+  const caution = status === 'needs_review'
+    ? (fallback ? ' No candidate fully met the quality bar; this is the best usable one — review it before launching.' : ' Best available, but review it before launching.')
+    : ''
   const overlap = overlaps ? ' Note: it overlaps with another recommended question.' : ''
   return `${base}${caution}${overlap}`
 }
@@ -526,16 +541,17 @@ export async function evaluateCandidates({ agentResults, questionTypes, transcri
   for (let slot = 0; slot < numSlots; slot++) {
     const list = evaluated.filter(c => c.slot === slot)
     if (list.length === 0) continue
-    const { pick = null, status = 'unavailable', overlaps = false } = picks[slot] || {}
+    const { pick = null, status = 'unavailable', overlaps = false, fallback = false } = picks[slot] || {}
     const info = pick ? agentResults[pick.agentId] : null
     const recommendedKey = status === 'recommended' || status === 'needs_review' ? pick?.key : null
     results.push({
       questionIndex: slot,
       status,
+      fallback, // true: no candidate cleared the bar; this is the best usable one, for review
       recommendedAgentId: pick?.agentId || null,
       recommendedQuestionId: pick?.question?.id || null,
       score: pick?.evaluation.score ?? null,
-      reasoning: slotReasoning(status, pick, list, overlaps),
+      reasoning: slotReasoning(status, pick, list, overlaps, fallback),
       agentLabel: info?.label || null,
       agentColor: info?.color || null,
       agentIcon: info?.icon || null,

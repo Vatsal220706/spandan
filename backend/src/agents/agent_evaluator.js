@@ -31,12 +31,18 @@ APPROVAL RULES:
 5. Comparison — assess all candidates for the highest overall assessment value: conceptual depth, clear wording, strong distractors, appropriate difficulty.
 6. Approval — be strict. If a candidate is weak, inaccurate, repetitive or ambiguous, score it low; it is better that the teacher's slot is regenerated than that a weak question is approved. Quality matters more than selecting a question from every agent.
 
+JUDGE EACH QUESTION BY WHAT ITS TYPE CAN DO (the teacher chooses the type, so no type is worse than another):
+- True/False (TF): one statement with two options. Do not mark it down for having only two options, for being a single statement, or for having no "close distractor". A good TF statement is clearly true or clearly false per the session and tests a meaningful idea (a relationship, cause, comparison, purpose, or a common misconception). A plain check of an important fact from the session is a valid basic TF question; set recallOnly: true only when the statement copies a sentence almost word for word. A TF is weak only when it is ambiguous, trivial, or a give-away. A TF statement that breaks the teacher's rule 10 — it adds or combines figures into a number or total the transcript never states, or joins two facts so one part can be true and the other false — is NOT supported by the transcript: set grounded: false.
+- MCQ: one correct option and three plausible incorrect ones.
+- MSQ: two or more correct options; judge every option — all marked options must be correct and every unmarked option genuinely incorrect.
+Score a well-made question of any type as highly as a well-made question of another type.
+
 Judge every candidate against these approval rules and the TEACHER'S QUESTION RULES. Score EVERY candidate independently, 1 (poor) to 5 (excellent):
 - relevance        — Rules 1, 7: directly about an important idea in the session content; covers a topic rather than repeating another candidate's concept
 - correctness      — Rule 1: the question and every option are accurate and directly supported by the session content
 - answerValidity   — Rules 4, 9: exactly the marked option(s) are correct; every incorrect option is genuinely incorrect per the session
 - clarity          — Rule 6: concise (preferably within two lines), clear, unambiguous, no unnecessary jargon or confusing wording
-- educationalValue — Rules 3, 4, 8: tests understanding, application, cause and effect, comparisons or connections rather than only direct recall; MCQ distractors are plausible and conceptually close; an overly obvious True/False statement, or a correct option that is noticeably longer or easier to spot than the others, scores low
+- educationalValue — Rules 3, 4, 8: tests understanding, application, cause and effect, comparisons or connections rather than only direct recall; MCQ/MSQ distractors are plausible and conceptually close; a True/False statement is judged on whether it tests a meaningful idea and is not a give-away (see the type rules above); a correct option that is noticeably longer or easier to spot than the others, scores low
 - difficultyFit    — Rule 2: actual complexity matches its targetLevel, judged relative to how complex this session content is
   (basic = fundamental concepts, definitions, simple understanding; intermediate = application, comparisons, relationships, logical reasoning; advanced = complex scenarios, multiple concepts, analytical reasoning)
 

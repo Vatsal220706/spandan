@@ -1,4 +1,4 @@
-// The teacher's question-generation rules: what the prompt asks for (rules 1–9), and what is
+// The teacher's question-generation rules: what the prompt asks for (rules 1–10), and what is
 // enforced in code — answer-position balance (rule 5), no repeats of earlier questions (rule 7),
 // and one regeneration when an agent's output fails the checks (rule 9). No network.
 import { buildQuestionPrompt, balanceAnswerPositions } from '../services/questionService.js'
@@ -25,14 +25,36 @@ describe('prompt: original agent format + the teacher\'s rules', () => {
     expect(buildQuestionPrompt(transcript, ['MCQ'], 'medium', 'basic')).toContain('- MUST be very short and concise (under 15 words if possible).')
   })
 
-  it('adds all nine rules after the level instructions, taking priority where they differ', () => {
+  it('adds all ten rules after the level instructions, taking priority where they differ', () => {
     expect(p).toContain(TEACHER_QUESTION_RULES)
     expect(p.indexOf('DIFFICULTY TIER')).toBeLessThan(p.indexOf("TEACHER'S QUESTION RULES"))
     expect(p).toMatch(/where they differ, these rules take priority/)
-    for (let n = 1; n <= 9; n++) expect(TEACHER_QUESTION_RULES).toMatch(new RegExp(`\\n${n}\\. `))
+    for (let n = 1; n <= 10; n++) expect(TEACHER_QUESTION_RULES).toMatch(new RegExp(`\\n${n}\\. `))
     expect(TEACHER_QUESTION_RULES).toMatch(/Application-based questions may introduce a new scenario, but must use only concepts explained in the transcript/)
     expect(TEACHER_QUESTION_RULES).toMatch(/Avoid overly obvious True\/False statements/)
     expect(TEACHER_QUESTION_RULES).toMatch(/correct option must not be noticeably longer/)
+  })
+
+  it('rule 10: every agent gets the True/False rule, and the original T/F level lines stay', () => {
+    expect(TEACHER_QUESTION_RULES).toMatch(/10\. True\/False statements — Each statement tests exactly ONE idea/)
+    expect(TEACHER_QUESTION_RULES).toMatch(/Do not add, subtract or otherwise combine figures into a number or total the transcript does not state/)
+    expect(TEACHER_QUESTION_RULES).toMatch(/Do not join two facts/)
+    expect(TEACHER_QUESTION_RULES).toMatch(/never from arithmetic, trick wording or a figure taken out of context/)
+    const tfLines = {
+      basic: '1. T/F: A short, direct factual statement explicitly stated in the transcript.',
+      intermediate: '1. T/F: A clear statement testing the core purpose or relationship of a concept from the transcript.',
+      advanced: '1. T/F: A challenging statement testing a subtle distinction (such as necessary condition vs outcome) using the transcript\'s concepts.'
+    }
+    for (const [profile, line] of Object.entries(tfLines)) {
+      const prompt = buildQuestionPrompt(transcript, ['TF'], 'medium', profile)
+      expect(prompt).toContain(line)
+      expect(prompt).toContain('10. True/False statements')
+    }
+  })
+
+  it('rule 10: Agent 4 treats an invented total or a two-part statement as unsupported', () => {
+    expect(agentEvaluator.systemInstruction).toMatch(/breaks the teacher's rule 10/)
+    expect(agentEvaluator.systemInstruction).toMatch(/set grounded: false/)
   })
 
   it('lists earlier room questions not to repeat (rule 7)', () => {

@@ -247,28 +247,19 @@ export function resolveQuestionTypes(numQuestions, questionTypeMix) {
         return ['MSQ']
       }
 
-      let mcqCount = Math.round((mcqVal / total) * numQuestions)
-      let tfCount = Math.round((tfVal / total) * numQuestions)
-      let msqCount = Math.round((msqVal / total) * numQuestions)
-
-      let currentTotal = mcqCount + tfCount + msqCount
-      while (currentTotal < numQuestions) {
-        if (mcqVal >= tfVal && mcqVal >= msqVal) mcqCount++
-        else if (tfVal >= msqVal) tfCount++
-        else msqCount++
-        currentTotal++
-      }
-      while (currentTotal > numQuestions) {
-        if (msqCount > 0) msqCount--
-        else if (tfCount > 0) tfCount--
-        else if (mcqCount > 0) mcqCount--
-        currentTotal--
-      }
+      // Largest-remainder split: each type gets the whole part of its share, and the questions left
+      // over go to the largest fractional parts (ties broken at random, so no type is favoured).
+      // A type set to 0% never appears; a type set to 100% fills every slot.
+      const shares = [['MCQ', mcqVal], ['TF', tfVal], ['MSQ', msqVal]]
+        .map(([type, v]) => ({ type, exact: (Math.max(0, v) / total) * numQuestions, tie: Math.random() }))
+      shares.forEach(s => { s.count = Math.floor(s.exact) })
+      let left = numQuestions - shares.reduce((n, s) => n + s.count, 0)
+      const byRemainder = shares.filter(s => s.exact > 0)
+        .sort((a, b) => (b.exact - b.count) - (a.exact - a.count) || a.tie - b.tie)
+      for (let i = 0; left > 0 && byRemainder.length > 0; i = (i + 1) % byRemainder.length, left--) byRemainder[i].count++
 
       const types = []
-      for (let i = 0; i < mcqCount; i++) types.push('MCQ')
-      for (let i = 0; i < tfCount; i++) types.push('TF')
-      for (let i = 0; i < msqCount; i++) types.push('MSQ')
+      for (const s of shares) for (let i = 0; i < s.count; i++) types.push(s.type)
 
       for (let i = types.length - 1; i > 0; i--) {
         const j = Math.floor(Math.random() * (i + 1));
@@ -459,7 +450,7 @@ export async function generateMultiAgentQuestions(transcript, cfg = {}, deps = {
         .map(r => agentResults[r.recommendedAgentId]?.questions?.[r.questionIndex]?.question)
         .filter(Boolean)
       const rejectedTexts = slots.flatMap(i => validAgents.map(a => agentResults[a]?.questions?.[i]?.question)).filter(Boolean)
-      console.log(`[multi-agent] Agent 4 rejected every candidate for slot(s) ${slots.map(i => i + 1).join(', ')}; regenerating once`)
+      console.log(`[multi-agent] No candidate met the quality bar for slot(s) ${slots.map(i => i + 1).join(', ')}; regenerating once`)
 
       const sub = await runAllAgents({
         ...runCfg,
@@ -475,9 +466,21 @@ export async function generateMultiAgentQuestions(transcript, cfg = {}, deps = {
 
       const { results: subEval } = await evaluate(subResults, slotTypes, [...previousQuestions, ...approvedTexts])
       let recovered = 0
+      // recommended > best-usable fallback for review > nothing usable
+      const rank = (r) => r?.status === 'recommended' ? 3 : r?.status === 'needs_review' ? 2 : r?.status === 'no_good_candidate' ? 1 : 0
       for (const e of subEval) {
         if (e.status === 'unavailable') continue // keep the original candidates
         const slot = slots[e.questionIndex]
+        const old = evaluatorResults.find(r => r.questionIndex === slot)
+        // Keep the original candidates unless the regenerated ones are better.
+        const better = rank(e) > rank(old) || (rank(e) === 2 && rank(old) === 2 && (e.score ?? -1) > (old.score ?? -1))
+        if (!better) {
+          if (old) {
+            old.regenerated = true
+            if (old.status === 'no_good_candidate') old.reasoning = 'Every candidate was rejected again after regenerating once (weak, inaccurate, repetitive or ambiguous). Edit a question or regenerate.'
+          }
+          continue
+        }
         for (const a of validAgents) {
           const q = subResults[a]?.questions?.[e.questionIndex]
           if (q && agentResults[a]) agentResults[a].questions[slot] = q
@@ -486,9 +489,9 @@ export async function generateMultiAgentQuestions(transcript, cfg = {}, deps = {
           ...e,
           questionIndex: slot,
           regenerated: true,
-          reasoning: e.status === 'recommended'
-            ? `Regenerated after every first candidate was rejected. ${e.reasoning}`
-            : 'Every candidate was rejected again after regenerating once (weak, inaccurate, repetitive or ambiguous). Edit a question or regenerate.'
+          reasoning: e.status === 'no_good_candidate'
+            ? 'Every candidate was rejected again after regenerating once (weak, inaccurate, repetitive or ambiguous). Edit a question or regenerate.'
+            : `Regenerated because no first candidate met the quality bar. ${e.reasoning}`
         }
         if (e.status === 'recommended') recovered++
         const pos = evaluatorResults.findIndex(r => r.questionIndex === slot)
@@ -501,7 +504,8 @@ export async function generateMultiAgentQuestions(transcript, cfg = {}, deps = {
     // Approval rule 6: a slot where Agent 4 rejected every candidate is regenerated ONCE — the
     // three agents write new questions for just those slots (told to avoid the approved and the
     // rejected ones) and Agent 4 judges them again. Skipped when time is short.
-    const failedSlots = evaluatorResults.filter(r => r.status === 'no_good_candidate').map(r => r.questionIndex)
+    // A slot offered only as a "best usable, needs review" fallback is regenerated too.
+    const failedSlots = evaluatorResults.filter(r => r.status === 'no_good_candidate' || r.fallback).map(r => r.questionIndex)
     if (failedSlots.length > 0 && REGENERATE_REJECTED_SLOTS && Date.now() - startTime < REGENERATE_DEADLINE_MS) {
       regeneration = await regenerateSlots(failedSlots)
     }

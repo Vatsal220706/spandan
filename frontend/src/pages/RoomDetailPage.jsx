@@ -22,7 +22,7 @@ import { lastSegmentInData, segmentToStart } from '../lib/segments'
 import { installUnlockOnInteraction } from '../lib/sounds'
 import useGeneratedBatchCues from '../hooks/useGeneratedBatchCues'
 import { transcribeAudio, getTranscriptionStatus, convertWebMToWav } from '../services/serverTranscriptionService'
-import { requestQuestionGeneration, fetchAllRoomQuestions } from '../services/questionService'
+import { requestQuestionGeneration, fetchAllRoomQuestions, logQuestionReviews } from '../services/questionService'
 import { requestMultiAgentGeneration } from '../services/multiAgentService'
 import { API_URL } from '../config.js'
 import { ArrowLeft, Check, Clapperboard, Copy, FileText, Hourglass, LoaderCircle, Mic as MicIcon, PenLine, RefreshCw, Settings, Timer, Trophy, Users, X } from 'lucide-react'
@@ -1226,7 +1226,17 @@ function RoomDetailPage() {
     }
   }
 
-  const handleApproveQuestion = async (question) => {
+  // Review log for generated questions. `meta` comes from the approval pop-up: { generated, batchId,
+  // position }; `source` is which pop-up it came from. Approvals ride on POST /questions (the server
+  // logs them with the stored question); rejections and skips are sent here, fire-and-forget.
+  const reviewEntry = (question, meta, source) =>
+    meta ? { ...meta, source, segmentIndex: question?.segmentIndex ?? null } : undefined
+  const logReviews = (decision, items, source) => {
+    const entries = items.filter((m) => m?.generated).map((m) => ({ ...reviewEntry(m.generated, m, source), decision }))
+    logQuestionReviews(room?._id, entries)
+  }
+
+  const handleApproveQuestion = async (question, meta) => {
     try {
       const response = await fetch(`${API_URL}/questions`, {
         method: 'POST',
@@ -1243,7 +1253,8 @@ function RoomDetailPage() {
           segmentIndex: question.segmentIndex,
           timeToAnswer: question.timeToAnswer || roomSettings.timeToAnswer || 30,
           points: question.points || roomSettings.points || 100,
-          status: 'approved'
+          status: 'approved',
+          review: reviewEntry(question, meta, 'segment')
         })
       })
 
@@ -1264,12 +1275,12 @@ function RoomDetailPage() {
     }
   }
 
-  const handleRejectQuestion = (question) => {
-    console.log('Question rejected:', question.question)
+  const handleRejectQuestion = (question, meta) => {
+    if (meta) logReviews('rejected', [meta], 'segment')
   }
 
   // Handle approve from TextQuestionApprovalPopup (text-based questions)
-  const handleTextQuestionApprove = async (question) => {
+  const handleTextQuestionApprove = async (question, meta) => {
     try {
       const response = await fetch(`${API_URL}/questions`, {
         method: 'POST',
@@ -1286,7 +1297,8 @@ function RoomDetailPage() {
           segmentIndex: question.segmentIndex,
           timeToAnswer: question.timeToAnswer || roomSettings.timeToAnswer || 30,
           points: question.points || roomSettings.points || 100,
-          status: 'approved'
+          status: 'approved',
+          review: reviewEntry(question, meta, 'paste')
         })
       })
 
@@ -1306,8 +1318,8 @@ function RoomDetailPage() {
     }
   }
 
-  const handleTextQuestionReject = (question) => {
-    console.log('Text question rejected:', question.question)
+  const handleTextQuestionReject = (question, meta) => {
+    if (meta) logReviews('rejected', [meta], 'paste')
   }
 
   const handleTextQuestionClose = () => {
@@ -2194,6 +2206,7 @@ function RoomDetailPage() {
           questions={pendingQuestions}
           onApprove={handleApproveQuestion}
           onReject={handleRejectQuestion}
+          onSkip={(items) => logReviews('skipped', items, 'segment')}
           onComplete={() => {
             // All questions reviewed - close popup and resume for next segment
             setShowQuestionPopup(false)
@@ -2308,6 +2321,7 @@ function RoomDetailPage() {
           questions={pendingTextQuestions}
           onApprove={handleTextQuestionApprove}
           onReject={handleTextQuestionReject}
+          onSkip={(items) => logReviews('skipped', items, 'paste')}
           onClose={handleTextQuestionClose}
           onNext={handleTextQuestionClose}
           isLast={true}
