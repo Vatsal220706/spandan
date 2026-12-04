@@ -53,6 +53,9 @@ export const SIMILAR_QUALITY_BAND = 5
 const LEVELS = ['basic', 'intermediate', 'advanced']
 const TEACHER_LEVEL = { easy: 'basic', medium: 'intermediate', hard: 'advanced' }
 export const RECOMMEND_FROM = 60   // score at/above which a clean candidate is "acceptable"
+// A below-the-bar "best usable" pick at/above this score (and otherwise clean) may still be
+// auto-launched, so the teacher rarely has to choose by hand.
+export const AUTO_LAUNCH_MIN_SCORE = 50
 export const DUPLICATE_SIMILARITY = 0.6
 
 // Structural problems that make a question unusable as-is.
@@ -441,8 +444,9 @@ export function selectRecommendations(evaluated, numSlots, order = {}, ctx = {})
       const isDupOfChosen = (c) => chosen.some(o => similarity(fingerprint(c.question), fingerprint(o.question)) >= DUPLICATE_SIMILARITY)
       const fallback = usable.find(c => !isDupOfChosen(c)) || usable[0]
       if (fallback) {
+        const overlaps = isDupOfChosen(fallback) // checked before adding it, or it matches itself
         chosen.push(fallback)
-        picks[slot] = { pick: fallback, status: 'needs_review', overlaps: isDupOfChosen(fallback), fallback: true }
+        picks[slot] = { pick: fallback, status: 'needs_review', overlaps, fallback: true }
       } else {
         picks[slot] = { pick: null, status: 'no_good_candidate', overlaps: false }
       }
@@ -472,21 +476,58 @@ export function selectRecommendations(evaluated, numSlots, order = {}, ctx = {})
     chosen.push(pick)
     picks[slot] = { pick, status: 'recommended', overlaps: fresh.length === 0 }
   }
+
+  // Second pass: a slot still without a clean approval (no acceptable candidate, or only one that
+  // overlaps another pick) borrows a SPARE question — an acceptable candidate of the same type,
+  // written for another slot, that was not picked there and repeats nothing already chosen. Each
+  // agent writes one question per slot, so there are usually spares; this keeps the teacher from
+  // having to choose by hand. The caller moves the borrowed question into the slot (swaps).
+  const swaps = []
+  const used = new Set(chosen.map(c => c.key))
+  const touched = new Set() // `${agentId}#${slot}` already moved by a swap
+  const dupOfAny = (c, list) => list.some(o =>
+    similarity(fingerprint(c.question), fingerprint(o.question)) >= DUPLICATE_SIMILARITY ||
+    c.evaluation.duplicateOfKey === o.key || o.evaluation.duplicateOfKey === c.key)
+  for (let slot = 0; slot < numSlots; slot++) {
+    const cur = picks[slot]
+    if (!cur || (cur.status === 'recommended' && !cur.overlaps)) continue
+    const type = bySlot[slot][0]?.expectedType
+    if (!type) continue
+    const others = chosen.filter(o => o !== cur.pick)
+    const spare = evaluated
+      .filter(c => c.slot !== slot && c.expectedType === type && c.evaluation.verdict === 'acceptable' &&
+        !used.has(c.key) && picks[c.slot]?.status === 'recommended' &&
+        !touched.has(`${c.agentId}#${c.slot}`) && !touched.has(`${c.agentId}#${slot}`) &&
+        !dupOfAny(c, others) &&
+        !previous.some(p => similarity(c.question?.question || '', p) >= DUPLICATE_SIMILARITY))
+      .sort((a, b) => compareCandidates(a, b, order))[0]
+    if (!spare) continue
+    if (cur.pick) { used.delete(cur.pick.key); chosen.splice(chosen.indexOf(cur.pick), 1) }
+    used.add(spare.key)
+    chosen.push(spare)
+    touched.add(`${spare.agentId}#${spare.slot}`)
+    touched.add(`${spare.agentId}#${slot}`)
+    swaps.push({ agentId: spare.agentId, from: spare.slot, to: slot })
+    picks[slot] = { pick: spare, status: 'recommended', overlaps: false, borrowed: true }
+  }
+  Object.defineProperty(picks, 'swaps', { value: swaps, enumerable: false })
   return picks
 }
 
-function slotReasoning(status, pick, list, overlaps, fallback = false) {
+function slotReasoning(status, pick, list, overlaps, { fallback = false, borrowed = false, autoLaunchable = false } = {}) {
   if (status === 'unavailable') return 'The AI evaluator could not assess this question. Please review the candidates manually.'
   if (status === 'no_good_candidate') {
     const notes = list.map(c => c.evaluation.note).filter(Boolean).slice(0, 2).join(' ')
     return `All candidates were rejected (weak, inaccurate, repetitive or ambiguous).${notes ? ' ' + notes : ''}`
   }
   const base = pick.evaluation.note || 'Strongest candidate on correctness, clarity and relevance.'
-  const caution = status === 'needs_review'
-    ? (fallback ? ' No candidate fully met the quality bar; this is the best usable one — review it before launching.' : ' Best available, but review it before launching.')
-    : ''
+  const caution = status !== 'needs_review' ? ''
+    : !fallback ? ' Best available, but review it before launching.'
+      : autoLaunchable ? ' No candidate fully met the quality bar; this is the best usable one.'
+        : ' No candidate fully met the quality bar; this is the best usable one — review it before launching.'
+  const moved = borrowed ? ' (A spare approved question, written for another slot, was moved here.)' : ''
   const overlap = overlaps ? ' Note: it overlaps with another recommended question.' : ''
-  return `${base}${caution}${overlap}`
+  return `${base}${caution}${moved}${overlap}`
 }
 
 /**
@@ -537,21 +578,41 @@ export async function evaluateCandidates({ agentResults, questionTypes, transcri
 
   const picks = rawByKey === null ? {} : selectRecommendations(evaluated, numSlots, order, ctx)
 
+  // Move borrowed spare questions into the slot that needed them: the agent's question at the two
+  // slots trade places, both in the candidates and in agentResults (which the caller returns).
+  for (const { agentId, from, to } of picks.swaps || []) {
+    for (const c of evaluated) {
+      if (c.agentId !== agentId) continue
+      if (c.slot === from) c.slot = to
+      else if (c.slot === to) c.slot = from
+    }
+    const qs = agentResults[agentId]?.questions
+    if (qs) [qs[to], qs[from]] = [qs[from], qs[to]]
+  }
+
   const results = []
   for (let slot = 0; slot < numSlots; slot++) {
     const list = evaluated.filter(c => c.slot === slot)
     if (list.length === 0) continue
-    const { pick = null, status = 'unavailable', overlaps = false, fallback = false } = picks[slot] || {}
+    const { pick = null, status = 'unavailable', overlaps = false, fallback = false, borrowed = false } = picks[slot] || {}
+    // Auto-launch may send this slot's pick without the teacher: an approved pick, or a below-the-bar
+    // pick that is still decent (valid answer, grounded, no repeat, no blocking flag, score ≥
+    // AUTO_LAUNCH_MIN_SCORE) and does not overlap another pick.
+    const autoLaunchable = !!pick && !overlaps && (status === 'recommended' ||
+      (status === 'needs_review' && fallback && (pick.evaluation.score ?? 0) >= AUTO_LAUNCH_MIN_SCORE &&
+        pick.evaluation.flags.every(f => INFO_FLAGS.has(f))))
     const info = pick ? agentResults[pick.agentId] : null
     const recommendedKey = status === 'recommended' || status === 'needs_review' ? pick?.key : null
     results.push({
       questionIndex: slot,
       status,
       fallback, // true: no candidate cleared the bar; this is the best usable one, for review
+      borrowed, // true: a spare approved question written for another slot was moved here
+      autoLaunchable,
       recommendedAgentId: pick?.agentId || null,
       recommendedQuestionId: pick?.question?.id || null,
       score: pick?.evaluation.score ?? null,
-      reasoning: slotReasoning(status, pick, list, overlaps, fallback),
+      reasoning: slotReasoning(status, pick, list, overlaps, { fallback, borrowed, autoLaunchable }),
       agentLabel: info?.label || null,
       agentColor: info?.color || null,
       agentIcon: info?.icon || null,

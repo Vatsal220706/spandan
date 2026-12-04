@@ -159,6 +159,85 @@ describe('MultiAgentQuestionPopup auto-launch', () => {
     expect(onClose).not.toHaveBeenCalled()
   })
 
+  describe('launch queue', () => {
+    const threeSlots = {
+      agent_1: { agentId: 'agent_1', label: 'Basic', color: '#f59e0b', icon: '⚡', efficiencyLevel: 60, questions: [q('Basic Q1?'), q('Basic Q2?'), q('Basic Q3?')], error: null },
+      agent_3: { agentId: 'agent_3', label: 'Advanced', color: '#10b981', icon: '🧠', efficiencyLevel: 90, questions: [q('Advanced Q1?'), q('Advanced Q2?'), q('Advanced Q3?')], error: null }
+    }
+    const renderThree = (evaluatorResults, extra = {}) => {
+      const onApprove = jest.fn()
+      render(
+        <MultiAgentQuestionPopup agentResults={threeSlots} evaluatorResults={evaluatorResults} launchMode="auto"
+          roomSettings={{ timeToAnswer: 5, points: 100 }} onApprove={onApprove} onClose={jest.fn()} onRegenerate={jest.fn()} {...extra} />
+      )
+      return onApprove
+    }
+    const launched = (onApprove) => onApprove.mock.calls.map(c => c[0].question)
+    const goTo = (n) => fireEvent.click(screen.getByRole('button', { name: String(n) }))
+
+    it('viewing another question never cuts off the live one', () => {
+      const onApprove = renderThree([rec(0, 'agent_3'), rec(1, 'agent_1'), rec(2, 'agent_3')])
+      tick(AUTO_LAUNCH_DELAY_S)                 // Q1 live for 5s
+      tick(2)
+      goTo(3)                                   // look at Q3 while Q1 is live
+      tick(2)
+      expect(launched(onApprove)).toEqual(['Advanced Q1?'])
+      tick(1 + AUTO_LAUNCH_DELAY_S - 1)         // Q1 ends, countdown for Q2 almost done
+      expect(launched(onApprove)).toEqual(['Advanced Q1?'])
+      tick(1)
+      expect(launched(onApprove)).toEqual(['Advanced Q1?', 'Basic Q2?']) // Q2 next, not the viewed Q3
+    })
+
+    it('launches every recommended question while one waits for the teacher, then the teacher\'s pick', () => {
+      const onApprove = renderThree([rec(0, 'agent_3'), rec(1, 'agent_1', 'needs_review'), rec(2, 'agent_1')])
+      goTo(2)                                   // the question that needs the teacher
+      expect(screen.getByText(/Auto-launch is waiting/)).toBeTruthy()
+      fireEvent.click(screen.getAllByText('Select')[1]) // Advanced's card
+      fireEvent.click(screen.getByText(/Queue — launch after the others/))
+      expect(screen.getAllByText(/queued/i).length).toBeGreaterThan(0)
+      tick(AUTO_LAUNCH_DELAY_S + 5)             // Q1
+      tick(AUTO_LAUNCH_DELAY_S + 5)             // Q3 (recommended) goes before the teacher's pick
+      tick(AUTO_LAUNCH_DELAY_S)                 // then the teacher's Q2, 5s after Q3 ends
+      expect(launched(onApprove)).toEqual(['Advanced Q1?', 'Basic Q3?', 'Advanced Q2?'])
+    })
+
+    it('auto-launches a decent best-usable pick Agent 4 marks autoLaunchable', () => {
+      const onApprove = renderThree([{ ...rec(0, 'agent_1', 'needs_review'), fallback: true, autoLaunchable: true }])
+      tick(AUTO_LAUNCH_DELAY_S)
+      expect(launched(onApprove)).toEqual(['Basic Q1?'])
+    })
+
+    it('a pick that is not autoLaunchable still waits for the teacher', () => {
+      const onApprove = renderThree([{ ...rec(0, 'agent_3'), autoLaunchable: false }])
+      tick(AUTO_LAUNCH_DELAY_S + 2)
+      expect(onApprove).not.toHaveBeenCalled()
+    })
+
+    it('a queued pick can be removed from the queue', () => {
+      const onApprove = renderThree([rec(0, 'agent_3'), rec(1, 'agent_1', 'needs_review')])
+      goTo(2)
+      fireEvent.click(screen.getAllByText('Select')[0])
+      fireEvent.click(screen.getByText(/Queue — launch after the others/))
+      fireEvent.click(screen.getByText('Remove from queue'))
+      tick(AUTO_LAUNCH_DELAY_S + 5 + AUTO_LAUNCH_DELAY_S + 2)
+      expect(launched(onApprove)).toEqual(['Advanced Q1?'])
+    })
+
+    it('manual mode: launching while a question is live queues it instead of cutting it off', () => {
+      const onApprove = renderThree([], { launchMode: 'manual' })
+      fireEvent.click(screen.getAllByText('Select')[0])
+      fireEvent.click(screen.getByText(/Launch to Students/)) // nothing live: goes now
+      expect(launched(onApprove)).toEqual(['Basic Q1?'])
+      goTo(2)
+      fireEvent.click(screen.getAllByText('Select')[1])
+      fireEvent.click(screen.getByText(/Queue — launch after the others/))
+      tick(4)
+      expect(launched(onApprove)).toEqual(['Basic Q1?'])
+      tick(1 + AUTO_LAUNCH_DELAY_S)              // Q1 ends, 5s gap, Q2 goes
+      expect(launched(onApprove)).toEqual(['Basic Q1?', 'Advanced Q2?'])
+    })
+  })
+
   it('never auto-launches in manual mode', () => {
     const onApprove = renderAuto([rec(0, 'agent_3')], { launchMode: 'manual' })
     tick(AUTO_LAUNCH_DELAY_S + 2)

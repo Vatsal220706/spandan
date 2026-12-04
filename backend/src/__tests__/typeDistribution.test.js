@@ -138,6 +138,65 @@ describe('best usable candidate instead of "No strong candidate"', () => {
   })
 })
 
+describe('a slot without a good question borrows a spare one (manual choice is rarely needed)', () => {
+  const byText = (scores) => async (prompt) => JSON.stringify({
+    evaluations: [...prompt.matchAll(/\[(C\d+)\][^\n]*\nQ: ([^\n]*)/g)].map(m => ({ id: m[1], ...perfect, ...(scores(m[2]) || {}) }))
+  })
+
+  it('moves an unused approved question of the same type into the empty slot', async () => {
+    const agentResults = {
+      agent_1: { label: 'Basic', questions: [makeQuestion('MCQ', 'b', 0), makeQuestion('MCQ', 'b', 1)] },
+      agent_2: { label: 'Intermediate', questions: [makeQuestion('MCQ', 'i', 0), makeQuestion('MCQ', 'i', 4)] }
+    }
+    const spareText = agentResults.agent_2.questions[1].question
+    // Every slot-1 candidate has a wrong answer; slot 2 has two good ones.
+    const callModel = byText(t => /^Slot 0 /.test(t) ? { answerValid: false } : /run i/.test(t) ? { clarity: 4 } : null)
+    const { results } = await evaluateCandidates({ agentResults, questionTypes: ['MCQ', 'MCQ'], transcript, callModel })
+    expect(results.map(r => r.status)).toEqual(['recommended', 'recommended'])
+    expect(results[0].borrowed).toBe(true)
+    expect(results[0].autoLaunchable).toBe(true)
+    expect(results[0].recommendedAgentId).toBe('agent_2')
+    expect(agentResults.agent_2.questions[0].question).toBe(spareText) // moved into slot 1
+    expect(results[1].recommendedAgentId).toBe('agent_1')
+  })
+
+  it('does not borrow a question of another type', async () => {
+    const agentResults = {
+      agent_1: { label: 'Basic', questions: [makeQuestion('TF', 'b', 0), makeQuestion('MCQ', 'b', 1)] },
+      agent_2: { label: 'Intermediate', questions: [makeQuestion('TF', 'i', 0), makeQuestion('MCQ', 'i', 4)] }
+    }
+    const callModel = byText(t => /^Slot 0 /.test(t) ? { answerValid: false } : null)
+    const { results } = await evaluateCandidates({ agentResults, questionTypes: ['TF', 'MCQ'], transcript, callModel })
+    expect(results[0].status).toBe('no_good_candidate')
+    expect(results[0].autoLaunchable).toBe(false)
+  })
+})
+
+describe('autoLaunchable: which picks auto-launch may send', () => {
+  const results1 = () => ({ agent_1: { label: 'Basic', questions: [makeQuestion('MCQ', 'b', 0)] } })
+  const run = (scores) => evaluateCandidates({
+    agentResults: results1(), questionTypes: ['MCQ'], transcript,
+    callModel: async (prompt) => JSON.stringify({ evaluations: [...prompt.matchAll(/\[(C\d+)\]/g)].map(m => ({ id: m[1], ...perfect, ...scores })) })
+  }).then(r => r.results[0])
+
+  it('an approved pick: yes', async () => {
+    expect((await run({})).autoLaunchable).toBe(true)
+  })
+  it('a clean best-usable pick scoring 50–59: yes', async () => {
+    const r = await run({ relevance: 3, correctness: 4, answerValidity: 4, clarity: 3, educationalValue: 2, difficultyFit: 2 }) // 55
+    expect(r.status).toBe('needs_review')
+    expect(r.autoLaunchable).toBe(true)
+  })
+  it('a best-usable pick under 50: no, the teacher decides', async () => {
+    const r = await run({ relevance: 2, correctness: 4, answerValidity: 4, clarity: 2, educationalValue: 2, difficultyFit: 2 }) // 49
+    expect(r.status).toBe('needs_review')
+    expect(r.autoLaunchable).toBe(false)
+  })
+  it('a wrong answer: no', async () => {
+    expect((await run({ answerValid: false })).autoLaunchable).toBe(false)
+  })
+})
+
 describe('regenerating a slot that only had a below-the-bar pick', () => {
   const middling = { relevance: 3, correctness: 4, answerValidity: 4, clarity: 3, educationalValue: 2, difficultyFit: 2 }
   const run = (secondRound) => {
